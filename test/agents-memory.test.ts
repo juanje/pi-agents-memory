@@ -1,7 +1,22 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Mock child_process.spawn so /save tests can assert extraction launches
+// without running a real `pi` subprocess.
+const { spawnCalls } = vi.hoisted(() => ({ spawnCalls: [] as unknown[][] }));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    spawn: (...args: unknown[]) => {
+      spawnCalls.push(args);
+      return { pid: 4321, unref: () => {} };
+    },
+  };
+});
+
 import agentsMemory, {
   buildExtractionPrompt,
   checkConsolidationDue,
@@ -32,6 +47,10 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+beforeEach(() => {
+  spawnCalls.length = 0;
 });
 
 // --- Scaffold helpers ---
@@ -397,21 +416,33 @@ describe("checkConsolidationDue", () => {
 describe("agentsMemory extension", () => {
   function createMockPi() {
     const handlers: Record<string, (...args: any[]) => any> = {};
+    const commands: Record<string, { description?: string; handler: (...args: any[]) => any }> = {};
     return {
       pi: {
         on(event: string, handler: (...args: unknown[]) => unknown) {
           handlers[event] = handler;
         },
+        registerCommand(name: string, options: { handler: (...args: unknown[]) => unknown }) {
+          commands[name] = options as { handler: (...args: any[]) => any };
+        },
       } as any,
       handlers,
+      commands,
     };
   }
 
   function mockCtx(cwd: string, entries: any[] = []) {
+    const notifications: { message: string; level: string }[] = [];
     return {
       cwd,
+      notifications,
       sessionManager: {
         getEntries: () => entries,
+      },
+      ui: {
+        notify: (message: string, level: string) => {
+          notifications.push({ message, level });
+        },
       },
     };
   }
@@ -591,6 +622,177 @@ describe("agentsMemory extension", () => {
 
       // reason "reload" should not trigger save — no error expected
       await handlers.session_shutdown({ reason: "reload" }, ctx);
+      expect(spawnCalls).toHaveLength(0);
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+    }
+  });
+
+  // --- /save command ---
+
+  it("registers a /save command with description", () => {
+    const dir = makeTempDir("am-save-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    try {
+      const { pi, commands, handlers } = createMockPi();
+      agentsMemory(pi);
+
+      expect(commands.save).toBeDefined();
+      expect(typeof commands.save.handler).toBe("function");
+      expect(commands.save.description).toMatch(/persist|save|memory/i);
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+    }
+  });
+
+  it("does not register /save inside extraction subprocesses", () => {
+    const original = process.env[SAVE_ENV_KEY];
+    process.env[SAVE_ENV_KEY] = "1";
+    try {
+      const { pi, commands, handlers } = createMockPi();
+      agentsMemory(pi);
+      expect(commands.save).toBeUndefined();
+      expect(Object.keys(handlers)).toHaveLength(0);
+    } finally {
+      if (original !== undefined) {
+        process.env[SAVE_ENV_KEY] = original;
+      } else {
+        delete process.env[SAVE_ENV_KEY];
+      }
+    }
+  });
+
+  it("/save launches extraction with the conversation and save instructions", async () => {
+    const dir = makeTempDir("am-save-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    try {
+      const { pi, commands, handlers } = createMockPi();
+      agentsMemory(pi);
+
+      const entries = [
+        { type: "message", message: { role: "user", content: "we switched to ruff" } },
+        { type: "message", message: { role: "assistant", content: "done, updated configs" } },
+      ];
+      const ctx = mockCtx(join(dir, "test-project"), entries);
+
+      await handlers.session_start({}, ctx);
+      await commands.save.handler("", ctx);
+
+      expect(spawnCalls).toHaveLength(1);
+      const [cmd, args, options] = spawnCalls[0] as [string, string[], Record<string, any>];
+      expect(cmd).toBe("pi");
+      expect(args[0]).toBe("-p");
+      expect(args[1]).toContain("we switched to ruff");
+      expect(args[1]).toContain("test-project");
+      expect(options.cwd).toBe(memDir);
+      expect(options.env[SAVE_ENV_KEY]).toBe("1");
+
+      // Lock file written so concurrent saves are deduplicated
+      const lock = join(memDir, "hooks", ".state", "test-project.lock");
+      expect(readFileSafe(lock)).toContain("4321");
+
+      // User got feedback
+      expect(ctx.notifications.length).toBeGreaterThan(0);
+      expect(ctx.notifications[0].message).toMatch(/saved|memory/i);
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+    }
+  });
+
+  it("/save with no conversation notifies and does not spawn", async () => {
+    const dir = makeTempDir("am-save-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    try {
+      const { pi, commands, handlers } = createMockPi();
+      agentsMemory(pi);
+
+      const ctx = mockCtx(join(dir, "test-project"), []);
+      await handlers.session_start({}, ctx);
+      await commands.save.handler("", ctx);
+
+      expect(spawnCalls).toHaveLength(0);
+      expect(ctx.notifications[0].message).toMatch(/nothing/i);
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+    }
+  });
+
+  it("/save on a skipped or unknown project notifies and does not spawn", async () => {
+    const dir = makeTempDir("am-save-");
+    const memDir = scaffoldMemoryDir(dir);
+    const projectDir = scaffoldProject(memDir, "skipped-project");
+    writeFileSync(join(projectDir, ".skip"), "");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    try {
+      const { pi, commands, handlers } = createMockPi();
+      agentsMemory(pi);
+
+      const ctx = mockCtx(join(dir, "skipped-project"), [
+        { type: "message", message: { role: "user", content: "hello" } },
+      ]);
+      await handlers.session_start({}, ctx);
+      await commands.save.handler("", ctx);
+
+      expect(spawnCalls).toHaveLength(0);
+      expect(ctx.notifications[0].message).toMatch(/no .*memory|not enabled/i);
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+    }
+  });
+
+  it("/save before session_start notifies and does not spawn", async () => {
+    const dir = makeTempDir("am-save-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    try {
+      const { pi, commands, handlers } = createMockPi();
+      agentsMemory(pi);
+
+      const ctx = mockCtx(join(dir, "test-project"), [
+        { type: "message", message: { role: "user", content: "hello" } },
+      ]);
+      // No session_start fired — projectDir not resolved yet
+      await commands.save.handler("", ctx);
+
+      expect(spawnCalls).toHaveLength(0);
+      expect(ctx.notifications[0].message).toMatch(/no .*memory|not enabled/i);
     } finally {
       if (original !== undefined) {
         process.env.AGENT_MEMORY_DIR = original;

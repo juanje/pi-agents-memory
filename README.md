@@ -51,6 +51,12 @@ The threshold is configurable in `~/agents-memory/config.json`:
 { "auto_save_threshold": 10 }
 ```
 
+### Manual save
+
+Run `/save` to persist the session on demand. It runs the same extraction
+pipeline as auto-save (instructions from `~/agents-memory/commands/save.md`)
+and notifies you of the result.
+
 ### Background consolidation
 
 At session start, checks if a consolidation cycle is due and launches it

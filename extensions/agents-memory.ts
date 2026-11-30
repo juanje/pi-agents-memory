@@ -385,16 +385,17 @@ export default function agentsMemory(pi: ExtensionAPI) {
     lastSaveAt = 0;
   }
 
-  function doSave(ctx: { sessionManager: { getEntries(): unknown[] } }) {
-    if (!projectDir) return;
+  function doSave(ctx: { sessionManager: { getEntries(): unknown[] } }): boolean {
+    if (!projectDir) return false;
 
     const entries = ctx.sessionManager.getEntries() as unknown as SessionEntry[];
     const conversation = filterConversation(entries);
-    if (!conversation) return;
+    if (!conversation) return false;
 
     const prompt = buildExtractionPrompt(memoryDir, projectDir, projectName, conversation);
-    launchExtraction(memoryDir, prompt, projectName);
-    lastSaveAt = messageCount;
+    const launched = launchExtraction(memoryDir, prompt, projectName);
+    if (launched) lastSaveAt = messageCount;
+    return launched;
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -445,6 +446,31 @@ export default function agentsMemory(pi: ExtensionAPI) {
   pi.on("session_before_compact", async (_event, ctx) => {
     if (!projectDir) return;
     doSave(ctx);
+  });
+
+  // /save — explicit user-triggered persistence, same pipeline as auto-save.
+  pi.registerCommand("save", {
+    description: "Persist this session's work to agents-memory",
+    handler: async (_args, ctx) => {
+      if (!projectDir) {
+        ctx.ui.notify("agents-memory: no project memory enabled for this session", "info");
+        return;
+      }
+
+      const entries = ctx.sessionManager.getEntries() as unknown as SessionEntry[];
+      if (!filterConversation(entries)) {
+        ctx.ui.notify("agents-memory: nothing to save from this session", "info");
+        return;
+      }
+
+      const saved = doSave(ctx);
+      ctx.ui.notify(
+        saved
+          ? "agents-memory: session saved"
+          : "agents-memory: a save for this project is already running",
+        "info",
+      );
+    },
   });
 }
 
