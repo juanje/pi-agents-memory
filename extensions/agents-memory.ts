@@ -15,6 +15,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const DEFAULT_SAVE_THRESHOLD = 10;
 const MESSAGE_CUSTOM_TYPE = "agents-memory";
+const SAVE_ENTRY_TYPE = "agents-memory-save";
 const SAVE_ENV_KEY = "AGENT_MEMORY_SAVE";
 
 const RULES = `## Agent Memory
@@ -360,6 +361,58 @@ function buildExtractionPrompt(
   );
 }
 
+// --- Save feedback ---
+
+interface SaveEntryData {
+  project: string;
+  trigger: "manual" | "shutdown" | "threshold" | "compact";
+  savedAt: string;
+}
+
+/**
+ * Minimal duck-typed TUI component: render(width) -> lines. Built inline to
+ * avoid importing pi-tui, which may not be resolvable in older runtimes.
+ */
+function renderSaveEntry(entry: { data?: unknown }): {
+  render: (width: number) => readonly string[];
+} {
+  const data = (entry.data ?? {}) as Partial<SaveEntryData>;
+  const line = `💾 agents-memory: saved ${data.project ?? "project"} (${data.trigger ?? "save"})`;
+  return { render: () => [line] };
+}
+
+/**
+ * Post a status message to the hosting Orca chat. Orca renders Pi chats
+ * itself and ignores Pi custom entries, display messages and toasts; its
+ * mail channel (`orca orchestration send`) is the only one that reliably
+ * shows text in the chat without triggering an LLM turn. Best effort: any
+ * failure is swallowed, other channels still fire.
+ */
+function notifyOrcaChat(body: string, orcaSessionId: string): void {
+  const cli = process.env.ORCA_CLI_COMMAND || "orca";
+  try {
+    const child = spawn(
+      cli,
+      [
+        "orchestration",
+        "send",
+        "--to",
+        `orca_session_id:${orcaSessionId}`,
+        "--subject",
+        "agents-memory",
+        "--body",
+        body,
+        "--json",
+      ],
+      { stdio: "ignore", detached: true },
+    );
+    child.on("error", () => {});
+    child.unref();
+  } catch {
+    // Feedback is best effort; never break a save over it.
+  }
+}
+
 // --- Extension entry point ---
 
 export default function agentsMemory(pi: ExtensionAPI) {
@@ -376,6 +429,36 @@ export default function agentsMemory(pi: ExtensionAPI) {
   let lastSaveAt = 0;
   let threshold = DEFAULT_SAVE_THRESHOLD;
 
+  // Visible save feedback, one channel per host:
+  // - Pi native TUI: appendEntry custom entry rendered by registerEntryRenderer.
+  // - Orca chat: mail via `orca orchestration send` (Orca renders the chat
+  //   itself and ignores Pi custom entries and toasts).
+  // Both APIs are optional because older installed runtimes may lack them.
+  const piCompat = pi as unknown as {
+    appendEntry?: (customType: string, data?: unknown) => void;
+    registerEntryRenderer?: (
+      customType: string,
+      renderer: (entry: { data?: unknown }) => unknown,
+    ) => void;
+  };
+  const orcaSessionId = process.env.ORCA_AGENT_SESSION_ID;
+
+  function notifyUser(message: string): void {
+    if (orcaSessionId) notifyOrcaChat(message, orcaSessionId);
+  }
+
+  function recordSave(trigger: SaveEntryData["trigger"]): void {
+    const data: SaveEntryData = {
+      project: projectName,
+      trigger,
+      savedAt: new Date().toISOString(),
+    };
+    piCompat.appendEntry?.(SAVE_ENTRY_TYPE, data);
+    notifyUser(`💾 agents-memory: saved ${projectName} (${trigger})`);
+  }
+
+  piCompat.registerEntryRenderer?.(SAVE_ENTRY_TYPE, renderSaveEntry);
+
   function resetState() {
     context = "";
     messageInjected = false;
@@ -385,7 +468,10 @@ export default function agentsMemory(pi: ExtensionAPI) {
     lastSaveAt = 0;
   }
 
-  function doSave(ctx: { sessionManager: { getEntries(): unknown[] } }): boolean {
+  function doSave(
+    ctx: { sessionManager: { getEntries(): unknown[] } },
+    trigger: SaveEntryData["trigger"],
+  ): boolean {
     if (!projectDir) return false;
 
     const entries = ctx.sessionManager.getEntries() as unknown as SessionEntry[];
@@ -394,7 +480,10 @@ export default function agentsMemory(pi: ExtensionAPI) {
 
     const prompt = buildExtractionPrompt(memoryDir, projectDir, projectName, conversation);
     const launched = launchExtraction(memoryDir, prompt, projectName);
-    if (launched) lastSaveAt = messageCount;
+    if (launched) {
+      lastSaveAt = messageCount;
+      recordSave(trigger);
+    }
     return launched;
   }
 
@@ -432,20 +521,20 @@ export default function agentsMemory(pi: ExtensionAPI) {
     if (!projectDir) return;
     messageCount++;
     if (messageCount - lastSaveAt < threshold) return;
-    doSave(ctx);
+    doSave(ctx, "threshold");
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
     if (!projectDir) return;
     if (event.reason !== "quit") return;
-    doSave(ctx);
+    doSave(ctx, "shutdown");
   });
 
   // Save before compaction discards context. session_compact fires after the
   // compaction is applied (entries already trimmed), so it's too late there.
   pi.on("session_before_compact", async (_event, ctx) => {
     if (!projectDir) return;
-    doSave(ctx);
+    doSave(ctx, "compact");
   });
 
   // /save — explicit user-triggered persistence, same pipeline as auto-save.
@@ -463,7 +552,14 @@ export default function agentsMemory(pi: ExtensionAPI) {
         return;
       }
 
-      const saved = doSave(ctx);
+      const saved = doSave(ctx, "manual");
+      // Success feedback comes from recordSave; on failure (lock busy) toasts
+      // are invisible in Orca, so also post to the Orca chat channel.
+      if (!saved) {
+        notifyUser(
+          "⏳ agents-memory: a save for this project is already running — try again in a moment",
+        );
+      }
       ctx.ui.notify(
         saved
           ? "agents-memory: session saved"
@@ -490,6 +586,8 @@ export {
   RULES,
   readFileSafe,
   readJson,
+  renderSaveEntry,
+  SAVE_ENTRY_TYPE,
   SAVE_ENV_KEY,
   STACK_MARKERS,
 };

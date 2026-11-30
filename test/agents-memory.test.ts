@@ -12,7 +12,7 @@ vi.mock("node:child_process", async (importOriginal) => {
     ...actual,
     spawn: (...args: unknown[]) => {
       spawnCalls.push(args);
-      return { pid: 4321, unref: () => {} };
+      return { pid: 4321, unref: () => {}, on: () => {} };
     },
   };
 });
@@ -31,6 +31,7 @@ import agentsMemory, {
   RULES,
   readFileSafe,
   readJson,
+  SAVE_ENTRY_TYPE,
   SAVE_ENV_KEY,
   STACK_MARKERS,
 } from "../extensions/agents-memory.js";
@@ -417,6 +418,8 @@ describe("agentsMemory extension", () => {
   function createMockPi() {
     const handlers: Record<string, (...args: any[]) => any> = {};
     const commands: Record<string, { description?: string; handler: (...args: any[]) => any }> = {};
+    const appendedEntries: { customType: string; data?: unknown }[] = [];
+    const entryRenderers: Record<string, (...args: any[]) => any> = {};
     return {
       pi: {
         on(event: string, handler: (...args: unknown[]) => unknown) {
@@ -425,9 +428,17 @@ describe("agentsMemory extension", () => {
         registerCommand(name: string, options: { handler: (...args: unknown[]) => unknown }) {
           commands[name] = options as { handler: (...args: any[]) => any };
         },
+        appendEntry(customType: string, data?: unknown) {
+          appendedEntries.push({ customType, data });
+        },
+        registerEntryRenderer(customType: string, renderer: (...args: unknown[]) => unknown) {
+          entryRenderers[customType] = renderer;
+        },
       } as any,
       handlers,
       commands,
+      appendedEntries,
+      entryRenderers,
     };
   }
 
@@ -680,7 +691,9 @@ describe("agentsMemory extension", () => {
     scaffoldProject(memDir, "test-project");
 
     const original = process.env.AGENT_MEMORY_DIR;
+    const originalOrcaSession = process.env.ORCA_AGENT_SESSION_ID;
     process.env.AGENT_MEMORY_DIR = memDir;
+    delete process.env.ORCA_AGENT_SESSION_ID;
     try {
       const { pi, commands, handlers } = createMockPi();
       agentsMemory(pi);
@@ -710,6 +723,307 @@ describe("agentsMemory extension", () => {
       // User got feedback
       expect(ctx.notifications.length).toBeGreaterThan(0);
       expect(ctx.notifications[0].message).toMatch(/saved|memory/i);
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+      if (originalOrcaSession !== undefined) {
+        process.env.ORCA_AGENT_SESSION_ID = originalOrcaSession;
+      } else {
+        delete process.env.ORCA_AGENT_SESSION_ID;
+      }
+    }
+  });
+
+  it("registers an entry renderer for save feedback", () => {
+    const dir = makeTempDir("am-entry-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    try {
+      const { pi, entryRenderers } = createMockPi();
+      agentsMemory(pi);
+
+      expect(typeof entryRenderers[SAVE_ENTRY_TYPE]).toBe("function");
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+    }
+  });
+
+  it("renders save feedback entries as a single text line", () => {
+    const dir = makeTempDir("am-entry-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    try {
+      const { pi, entryRenderers } = createMockPi();
+      agentsMemory(pi);
+
+      const component = entryRenderers[SAVE_ENTRY_TYPE](
+        { data: { project: "test-project", trigger: "manual", savedAt: "2026-11-30T02:00:00Z" } },
+        { expanded: false },
+        {},
+      );
+      const lines = component.render(80);
+      expect(Array.isArray(lines)).toBe(true);
+      expect(lines.length).toBe(1);
+      expect(lines[0]).toContain("test-project");
+      expect(lines[0]).toContain("manual");
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+    }
+  });
+
+  it("/save success appends a save feedback entry (not LLM context)", async () => {
+    const dir = makeTempDir("am-entry-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    try {
+      const { pi, commands, handlers, appendedEntries } = createMockPi();
+      agentsMemory(pi);
+
+      const entries = [
+        { type: "message", message: { role: "user", content: "we switched to ruff" } },
+      ];
+      const ctx = mockCtx(join(dir, "test-project"), entries);
+
+      await handlers.session_start({}, ctx);
+      spawnCalls.length = 0;
+      await commands.save.handler("", ctx);
+
+      expect(appendedEntries).toHaveLength(1);
+      expect(appendedEntries[0].customType).toBe(SAVE_ENTRY_TYPE);
+      expect(appendedEntries[0].data).toMatchObject({
+        project: "test-project",
+        trigger: "manual",
+      });
+      expect(typeof (appendedEntries[0].data as any).savedAt).toBe("string");
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+    }
+  });
+
+  it("/save success posts feedback to the Orca chat via orchestration send", async () => {
+    const dir = makeTempDir("am-entry-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    const originalOrcaSession = process.env.ORCA_AGENT_SESSION_ID;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    process.env.ORCA_AGENT_SESSION_ID = "test-orca-session";
+    try {
+      const { pi, commands, handlers } = createMockPi();
+      agentsMemory(pi);
+
+      const entries = [
+        { type: "message", message: { role: "user", content: "we switched to ruff" } },
+      ];
+      const ctx = mockCtx(join(dir, "test-project"), entries);
+
+      await handlers.session_start({}, ctx);
+      spawnCalls.length = 0;
+      await commands.save.handler("", ctx);
+
+      // One spawn for extraction, one for the Orca mail notification.
+      const orcaCall = spawnCalls.find(
+        (args) => (args[1] as string[])[0] === "orchestration",
+      ) as unknown[];
+      expect(orcaCall).toBeDefined();
+      const [cmd, args, options] = orcaCall as [string, string[], Record<string, any>];
+      expect(cmd).toBeTruthy();
+      expect(args).toContain("--to");
+      expect(args).toContain("orca_session_id:test-orca-session");
+      const bodyIndex = args.indexOf("--body");
+      expect(args[bodyIndex + 1]).toContain("test-project");
+      expect(args[bodyIndex + 1]).toContain("manual");
+      expect(options.stdio).toBe("ignore");
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+      if (originalOrcaSession !== undefined) {
+        process.env.ORCA_AGENT_SESSION_ID = originalOrcaSession;
+      } else {
+        delete process.env.ORCA_AGENT_SESSION_ID;
+      }
+    }
+  });
+
+  it("/save outside Orca does not spawn an orchestration send", async () => {
+    const dir = makeTempDir("am-entry-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    const originalOrcaSession = process.env.ORCA_AGENT_SESSION_ID;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    delete process.env.ORCA_AGENT_SESSION_ID;
+    try {
+      const { pi, commands, handlers } = createMockPi();
+      agentsMemory(pi);
+
+      const entries = [
+        { type: "message", message: { role: "user", content: "we switched to ruff" } },
+      ];
+      const ctx = mockCtx(join(dir, "test-project"), entries);
+
+      await handlers.session_start({}, ctx);
+      spawnCalls.length = 0;
+      await commands.save.handler("", ctx);
+
+      // Only the extraction child, no Orca mail.
+      for (const args of spawnCalls) {
+        expect((args[1] as string[])[0]).not.toBe("orchestration");
+      }
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+      if (originalOrcaSession !== undefined) {
+        process.env.ORCA_AGENT_SESSION_ID = originalOrcaSession;
+      } else {
+        delete process.env.ORCA_AGENT_SESSION_ID;
+      }
+    }
+  });
+
+  it("/save blocked by a live lock sends a visible display message", async () => {
+    const dir = makeTempDir("am-lock-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+    // Live lock: our own pid is guaranteed alive, so launchExtraction bails.
+    const lock = join(memDir, "hooks", ".state", "test-project.lock");
+    writeFileSync(lock, `${JSON.stringify({ pid: process.pid })}\n`);
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    const originalOrcaSession = process.env.ORCA_AGENT_SESSION_ID;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    process.env.ORCA_AGENT_SESSION_ID = "test-orca-session";
+    try {
+      const { pi, commands, handlers, appendedEntries } = createMockPi();
+      agentsMemory(pi);
+
+      const entries = [
+        { type: "message", message: { role: "user", content: "we switched to ruff" } },
+      ];
+      const ctx = mockCtx(join(dir, "test-project"), entries);
+
+      await handlers.session_start({}, ctx);
+      spawnCalls.length = 0;
+      await commands.save.handler("", ctx);
+
+      // No extraction child (pi -p) may launch while the lock is live.
+      for (const args of spawnCalls) {
+        expect((args[1] as string[])[0]).not.toBe("-p");
+      }
+      expect(appendedEntries).toHaveLength(0);
+      // Failure feedback must be visible in Orca too, not just a toast.
+      const orcaCall = spawnCalls.find(
+        (args) => (args[1] as string[])[0] === "orchestration",
+      ) as unknown[];
+      const bodyIndex = orcaCall
+        ? ((orcaCall[1] as string[]).indexOf("--body") as number)
+        : -1;
+      expect(bodyIndex).toBeGreaterThanOrEqual(0);
+      expect((orcaCall[1] as string[])[bodyIndex + 1]).toContain("already running");
+      expect(ctx.notifications[0].message).toContain("already running");
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+      if (originalOrcaSession !== undefined) {
+        process.env.ORCA_AGENT_SESSION_ID = originalOrcaSession;
+      } else {
+        delete process.env.ORCA_AGENT_SESSION_ID;
+      }
+    }
+  });
+
+  it("filterConversation excludes save feedback custom messages", () => {
+    const entries = [
+      { type: "message", message: { role: "user", content: "hello" } },
+      {
+        type: "custom_message",
+        customType: SAVE_ENTRY_TYPE,
+        content: "💾 agents-memory: saved test-project (manual)",
+      },
+    ];
+    expect(filterConversation(entries as any)).toBe("USER: hello");
+  });
+
+  it("auto-save on shutdown appends an entry with the shutdown trigger", async () => {
+    const dir = makeTempDir("am-entry-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    try {
+      const { pi, handlers, appendedEntries } = createMockPi();
+      agentsMemory(pi);
+
+      const entries = [{ type: "message", message: { role: "user", content: "hello" } }];
+      const ctx = mockCtx(join(dir, "test-project"), entries);
+
+      await handlers.session_start({}, ctx);
+      await handlers.session_shutdown({ reason: "quit" }, ctx);
+
+      expect(appendedEntries).toHaveLength(1);
+      expect(appendedEntries[0].data).toMatchObject({ trigger: "shutdown" });
+    } finally {
+      if (original !== undefined) {
+        process.env.AGENT_MEMORY_DIR = original;
+      } else {
+        delete process.env.AGENT_MEMORY_DIR;
+      }
+    }
+  });
+
+  it("failed or skipped saves do not append a feedback entry", async () => {
+    const dir = makeTempDir("am-entry-");
+    const memDir = scaffoldMemoryDir(dir);
+    scaffoldProject(memDir, "test-project");
+
+    const original = process.env.AGENT_MEMORY_DIR;
+    process.env.AGENT_MEMORY_DIR = memDir;
+    try {
+      const { pi, commands, handlers, appendedEntries } = createMockPi();
+      agentsMemory(pi);
+
+      // Nothing to save: no conversation entries
+      const ctx = mockCtx(join(dir, "test-project"), []);
+      await handlers.session_start({}, ctx);
+      await commands.save.handler("", ctx);
+
+      expect(appendedEntries).toHaveLength(0);
     } finally {
       if (original !== undefined) {
         process.env.AGENT_MEMORY_DIR = original;
