@@ -996,9 +996,7 @@ describe("agentsMemory extension", () => {
       const orcaCall = spawnCalls.find(
         (args) => (args[1] as string[])[0] === "orchestration",
       ) as unknown[];
-      const bodyIndex = orcaCall
-        ? ((orcaCall[1] as string[]).indexOf("--body") as number)
-        : -1;
+      const bodyIndex = orcaCall ? ((orcaCall[1] as string[]).indexOf("--body") as number) : -1;
       expect(bodyIndex).toBeGreaterThanOrEqual(0);
       expect((orcaCall[1] as string[])[bodyIndex + 1]).toContain("already running");
       expect(ctx.notifications[0].message).toContain("already running");
