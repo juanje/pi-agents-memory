@@ -369,6 +369,15 @@ describe("buildExtractionPrompt", () => {
 
 // --- checkConsolidationDue ---
 
+function writeConsolidationState(memDir: string, state: Record<string, unknown>): void {
+  const stateFile = join(memDir, "hooks", ".state", "consolidate.json");
+  writeFileSync(stateFile, JSON.stringify(state));
+}
+
+function daysAgo(days: number): string {
+  return new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+}
+
 describe("checkConsolidationDue", () => {
   it("returns daily when no state file exists", () => {
     const dir = makeTempDir("am-consol-");
@@ -376,39 +385,79 @@ describe("checkConsolidationDue", () => {
     expect(checkConsolidationDue(memDir)).toBe("daily");
   });
 
-  it("returns null when last run is today", () => {
+  it("returns null when all cycles ran today", () => {
     const dir = makeTempDir("am-consol-");
     const memDir = scaffoldMemoryDir(dir);
-    const stateFile = join(memDir, "hooks", ".state", "consolidate.json");
-    writeFileSync(stateFile, JSON.stringify({ last_run: new Date().toISOString().slice(0, 10) }));
+    writeConsolidationState(memDir, {
+      last_run: daysAgo(0),
+      last_weekly: daysAgo(0),
+      last_monthly: daysAgo(0),
+    });
     expect(checkConsolidationDue(memDir)).toBeNull();
   });
 
   it("returns daily when last run is yesterday", () => {
     const dir = makeTempDir("am-consol-");
     const memDir = scaffoldMemoryDir(dir);
-    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
-    const stateFile = join(memDir, "hooks", ".state", "consolidate.json");
-    writeFileSync(stateFile, JSON.stringify({ last_run: yesterday }));
+    writeConsolidationState(memDir, {
+      last_run: daysAgo(1),
+      last_weekly: daysAgo(1),
+      last_monthly: daysAgo(1),
+    });
     expect(checkConsolidationDue(memDir)).toBe("daily");
   });
 
   it("returns weekly when 8 days old", () => {
     const dir = makeTempDir("am-consol-");
     const memDir = scaffoldMemoryDir(dir);
-    const past = new Date(Date.now() - 8 * 86_400_000).toISOString().slice(0, 10);
-    const stateFile = join(memDir, "hooks", ".state", "consolidate.json");
-    writeFileSync(stateFile, JSON.stringify({ last_run: past }));
+    writeConsolidationState(memDir, {
+      last_run: daysAgo(8),
+      last_weekly: daysAgo(8),
+      last_monthly: daysAgo(8),
+    });
     expect(checkConsolidationDue(memDir)).toBe("weekly");
   });
 
   it("returns monthly when 30 days old", () => {
     const dir = makeTempDir("am-consol-");
     const memDir = scaffoldMemoryDir(dir);
-    const past = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
-    const stateFile = join(memDir, "hooks", ".state", "consolidate.json");
-    writeFileSync(stateFile, JSON.stringify({ last_run: past }));
+    writeConsolidationState(memDir, {
+      last_run: daysAgo(30),
+      last_weekly: daysAgo(30),
+      last_monthly: daysAgo(30),
+    });
     expect(checkConsolidationDue(memDir)).toBe("monthly");
+  });
+
+  it("returns weekly even when daily ran today (per-cycle clocks)", () => {
+    // The core bug: daily runs reset last_run, but weekly must still fire.
+    const dir = makeTempDir("am-consol-");
+    const memDir = scaffoldMemoryDir(dir);
+    writeConsolidationState(memDir, {
+      last_run: daysAgo(0),
+      last_weekly: daysAgo(8),
+      last_monthly: daysAgo(8),
+    });
+    expect(checkConsolidationDue(memDir)).toBe("weekly");
+  });
+
+  it("returns monthly taking precedence over weekly and daily", () => {
+    const dir = makeTempDir("am-consol-");
+    const memDir = scaffoldMemoryDir(dir);
+    writeConsolidationState(memDir, {
+      last_run: daysAgo(0),
+      last_weekly: daysAgo(10),
+      last_monthly: daysAgo(30),
+    });
+    expect(checkConsolidationDue(memDir)).toBe("monthly");
+  });
+
+  it("treats missing per-cycle fields as never run (overdue)", () => {
+    // Backwards compatibility: old state files only have last_run.
+    const dir = makeTempDir("am-consol-");
+    const memDir = scaffoldMemoryDir(dir);
+    writeConsolidationState(memDir, { last_run: daysAgo(0) });
+    expect(["weekly", "monthly"]).toContain(checkConsolidationDue(memDir));
   });
 });
 

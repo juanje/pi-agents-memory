@@ -253,23 +253,28 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function daysSince(dateStr: unknown): number {
+  // Missing or unparseable date means "never run" → overdue (Infinity).
+  if (typeof dateStr !== "string" || !dateStr) return Infinity;
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return Infinity;
+  return Math.floor((Date.now() - d.getTime()) / 86_400_000);
+}
+
 function checkConsolidationDue(memoryDir: string): string | null {
   const stateFile = join(memoryDir, "hooks", ".state", "consolidate.json");
+  if (!existsSync(stateFile)) return "daily"; // fresh instance: start light
   const state = readJson(stateFile);
 
   const runningPid = state.running_pid;
   if (typeof runningPid === "number" && isPidAlive(runningPid)) return null;
 
-  const lastRunStr = state.last_run;
-  if (typeof lastRunStr !== "string" || !lastRunStr) return "daily";
-
-  const lastRun = new Date(lastRunStr);
-  if (Number.isNaN(lastRun.getTime())) return "daily";
-
-  const days = Math.floor((Date.now() - lastRun.getTime()) / 86_400_000);
-  if (days >= 28) return "monthly";
-  if (days >= 7) return "weekly";
-  if (days >= 1) return "daily";
+  // Each cycle is tracked independently: daily runs reset last_run but
+  // must NOT reset the weekly/monthly clocks, otherwise weekly and monthly
+  // would only ever trigger if no session started for 7/28 days.
+  if (daysSince(state.last_monthly) >= 28) return "monthly";
+  if (daysSince(state.last_weekly) >= 7) return "weekly";
+  if (daysSince(state.last_run) >= 1) return "daily";
   return null;
 }
 
